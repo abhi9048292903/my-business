@@ -64,6 +64,17 @@ export type BillView = {
   lines: BillLineView[];
 };
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+  }
+}
+
+/**
+ * JSON fetch helper. A 401 (logged out or session expired) sends the user to
+ * /login; a NO_BUSINESS answer sends them to /setup. Auth endpoints handle their
+ * own errors, so they are not redirected.
+ */
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -72,12 +83,40 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
-  if (!response.ok) throw new Error(data.error || "Request failed");
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (!response.ok) {
+    if (typeof window !== "undefined" && !path.startsWith("/api/auth/")) {
+      if (response.status === 401 && window.location.pathname !== "/login") window.location.replace("/login");
+      if (data.code === "NO_BUSINESS" && window.location.pathname !== "/setup") window.location.replace("/setup");
+    }
+    throw new ApiError(data.error || "Request failed", response.status, data.code);
+  }
   return data;
 }
 
+export type Business = {
+  id: string;
+  business_name: string;
+  business_type: string;
+  upi_vpa: string;
+  role: string;
+};
+
+export type Me = {
+  user: { id: string; mobile: string; name: string | null };
+  businesses: Business[];
+  activeMerchantId: string | null;
+};
+
+/** Drops everything cached for the open business (catalog, profile). */
+export function forgetShop() {
+  localStorage.removeItem("hisaab-merchant");
+  localStorage.removeItem("hisaab-catalog");
+}
+
 export function rememberShop(shop: Shop) {
+  // A different business is now open: its catalog must not be mixed with the last one's.
+  if (rememberedShop()?.id !== shop.id) localStorage.removeItem("hisaab-catalog");
   localStorage.setItem("hisaab-merchant", JSON.stringify(shop));
   localStorage.setItem("hisaab-print", shop.printer_width || "58");
   document.documentElement.dataset.print = shop.printer_width || "58";

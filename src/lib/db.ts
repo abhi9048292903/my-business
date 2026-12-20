@@ -22,30 +22,102 @@ export function getDb(): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 4000;");
-  db.exec(schemaSql());
-  try {
-    db.exec("ALTER TABLE merchant ADD COLUMN business_type TEXT NOT NULL DEFAULT 'retail';");
-  } catch {
-    /* column already exists */
-  }
-  try {
-    db.exec("ALTER TABLE items ADD COLUMN item_type TEXT NOT NULL DEFAULT 'product';");
-  } catch {
-    /* column already exists */
-  }
-  try {
-    db.exec("ALTER TABLE items ADD COLUMN skills TEXT;");
-  } catch {
-    /* column already exists */
-  }
-  try {
-    db.exec("ALTER TABLE items ADD COLUMN service_type TEXT;");
-  } catch {
-    /* column already exists */
-  }
+  migrate(db);
   current.hisaabDb = db;
   current.currentFile = file;
   return db;
+}
+
+const SCHEMA_VERSION = 2;
+
+function tableExists(db: DatabaseSync, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+}
+
+function columnExists(db: DatabaseSync, table: string, column: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return rows.some((row) => row.name === column);
+}
+
+function addColumn(db: DatabaseSync, table: string, definition: string) {
+  const column = definition.split(" ")[0];
+  if (!columnExists(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition};`);
+}
+
+/**
+ * Brings any older database up to the current schema, then applies schema.sql
+ * (all CREATE ... IF NOT EXISTS) so fresh installs and upgraded ones end up identical.
+ */
+function migrate(db: DatabaseSync) {
+  const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  if (version < SCHEMA_VERSION && tableExists(db, "merchant")) {
+    // v1: columns added after the first release.
+    addColumn(db, "merchant", "business_type TEXT NOT NULL DEFAULT 'retail'");
+    addColumn(db, "items", "item_type TEXT NOT NULL DEFAULT 'product'");
+    addColumn(db, "items", "skills TEXT");
+    addColumn(db, "items", "service_type TEXT");
+
+    // v2: multi-business. Every owned row gets merchant_id; the single existing
+    // business (if any) keeps all of its data and is claimed by the first login
+    // whose phone number matches merchant.mobile.
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      addColumn(db, "merchant", "owner_user_id TEXT");
+      const existing = db.prepare("SELECT id FROM merchant ORDER BY created_at LIMIT 1").get() as { id: string } | undefined;
+      for (const table of ["categories", "items", "customers", "stock_movements", "ledger_entries", "purchases", "payment_events"]) {
+        addColumn(db, table, "merchant_id TEXT");
+        if (existing) db.prepare(`UPDATE ${table} SET merchant_id = ? WHERE merchant_id IS NULL`).run(existing.id);
+      }
+      if (!columnExists(db, "invoices", "merchant_id")) {
+        // Invoice numbers were globally unique; they are now unique per business.
+        // SQLite cannot drop a UNIQUE constraint, so the table is rebuilt.
+        db.exec(`
+          CREATE TABLE invoices_v2 (
+            id TEXT PRIMARY KEY,
+            merchant_id TEXT,
+            client_id TEXT,
+            seq INTEGER NOT NULL,
+            number TEXT NOT NULL,
+            customer_id TEXT REFERENCES customers(id),
+            customer_name TEXT,
+            status TEXT NOT NULL,
+            payment_mode TEXT NOT NULL,
+            gst_mode TEXT NOT NULL,
+            subtotal_paise INTEGER NOT NULL,
+            discount_paise INTEGER NOT NULL,
+            tax_paise INTEGER NOT NULL,
+            total_paise INTEGER NOT NULL,
+            bill_discount_percent REAL NOT NULL DEFAULT 0,
+            notes TEXT,
+            upi_uri TEXT,
+            utr TEXT,
+            payment_source TEXT,
+            paid_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (merchant_id, seq),
+            UNIQUE (merchant_id, number),
+            UNIQUE (merchant_id, client_id)
+          );
+        `);
+        db.prepare(
+          `INSERT INTO invoices_v2 SELECT id, ?, client_id, seq, number, customer_id, customer_name, status, payment_mode,
+             gst_mode, subtotal_paise, discount_paise, tax_paise, total_paise, bill_discount_percent, notes, upi_uri,
+             utr, payment_source, paid_at, created_at FROM invoices`,
+        ).run(existing?.id ?? null);
+        db.exec("DROP TABLE invoices;");
+        db.exec("ALTER TABLE invoices_v2 RENAME TO invoices;");
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
+  }
+  db.exec(schemaSql());
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }
 
 let inTransaction = false;
@@ -81,7 +153,16 @@ export type Merchant = {
   webhook_secret: string;
   printer_width: string;
   business_type: string;
+  owner_user_id: string | null;
   created_at: string;
+};
+
+export type User = {
+  id: string;
+  mobile: string;
+  name: string | null;
+  created_at: string;
+  last_login_at: string | null;
 };
 
 export type Item = {
@@ -114,6 +195,7 @@ export type Customer = {
 
 export type Invoice = {
   id: string;
+  merchant_id: string | null;
   client_id: string | null;
   seq: number;
   number: string;

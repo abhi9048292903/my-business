@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { listCustomers, listItems } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, readJson } from "@/lib/http";
 import { matchVoiceLine, parseVoiceBill } from "@/lib/voice";
 
@@ -7,12 +8,14 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const body = await readJson<{ transcript?: string }>(request);
     if (!body.transcript?.trim()) return jsonError("Say the items first");
     const parsed = parseVoiceBill(body.transcript);
-    const items = listItems();
-    const customers = listCustomers();
+    const items = listItems(auth.merchantId);
+    const customers = listCustomers(auth.merchantId);
     const matched = parsed.lines.map((line) => {
       const hit = matchVoiceLine(line, items);
       return {

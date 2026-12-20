@@ -1,16 +1,21 @@
 import { NextResponse } from "next/server";
 import { createItem, listCategories, listItems } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, readJson } from "@/lib/http";
 import { rupeesToPaise } from "@/lib/money";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  return NextResponse.json({ items: listItems(), categories: listCategories() });
+export async function GET(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
+  return NextResponse.json({ items: listItems(auth.merchantId), categories: listCategories(auth.merchantId) });
 }
 
 export async function POST(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const body = await readJson<{
       name?: string;
@@ -27,7 +32,7 @@ export async function POST(request: Request) {
       serviceType?: string;
     }>(request);
     if (!body.name?.trim()) return jsonError("Item name is required");
-    const item = createItem({
+    const item = createItem(auth.merchantId, {
       name: body.name,
       barcode: body.barcode,
       categoryId: body.categoryId,

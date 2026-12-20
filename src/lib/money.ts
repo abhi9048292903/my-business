@@ -12,6 +12,17 @@ export function formatINR(paise: number): string {
   }).format((paise || 0) / 100);
 }
 
+/** Like formatINR but drops ".00" on whole rupees, for tight spaces such as item cards. */
+export function formatINRShort(paise: number): string {
+  const whole = (paise || 0) % 100 === 0;
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    minimumFractionDigits: whole ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format((paise || 0) / 100);
+}
+
 export function formatINRPlain(paise: number): string {
   return `Rs ${(Math.max(0, paise) / 100).toFixed(2)}`;
 }

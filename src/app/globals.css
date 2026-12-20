@@ -51,6 +51,9 @@
   color-scheme: dark;
 }
 
+/* Layered so Tailwind utilities (w-auto, px-3, justify-between, ...) can override these.
+   Unlayered CSS beats every utility in Tailwind v4, which broke many inputs and buttons. */
+@layer base {
 * { box-sizing: border-box; }
 
 html, body { min-height: 100%; }
@@ -71,6 +74,9 @@ button { cursor: pointer; }
   outline-offset: 2px;
 }
 
+}
+
+@layer components {
 .font-display { font-family: var(--font-display), Georgia, serif; }
 
 .surface {
@@ -252,6 +258,7 @@ button { cursor: pointer; }
 .nav-link[aria-current="page"] {
   background: var(--accent);
   color: var(--accent-ink);
+}
 }
 
 @media print {

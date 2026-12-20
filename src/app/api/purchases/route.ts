@@ -1,16 +1,21 @@
 import { NextResponse } from "next/server";
 import { listItems, listPurchases, savePurchase, type PurchaseDraftLine } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, readJson } from "@/lib/http";
 import { parsePurchaseText } from "@/lib/purchase-parse";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  return NextResponse.json({ purchases: listPurchases() });
+export async function GET(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
+  return NextResponse.json({ purchases: listPurchases(auth.merchantId) });
 }
 
 export async function POST(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const body = await readJson<{
       action?: "parse" | "save";
@@ -24,7 +29,7 @@ export async function POST(request: Request) {
     if (body.action === "parse") {
       if (!body.text?.trim()) return jsonError("No bill text to read");
       const parsed = parsePurchaseText(body.text);
-      const items = listItems();
+      const items = listItems(auth.merchantId);
       const lines = parsed.lines.map((line) => {
         const item = items.find((candidate) => candidate.name.toLowerCase() === line.name.toLowerCase())
           || items.find((candidate) => candidate.name.toLowerCase().includes(line.name.toLowerCase()) || line.name.toLowerCase().includes(candidate.name.toLowerCase()));
@@ -34,7 +39,7 @@ export async function POST(request: Request) {
     }
 
     if (!body.lines?.length) return jsonError("Nothing to add to stock");
-    const purchase = savePurchase({
+    const purchase = savePurchase(auth.merchantId, {
       supplierName: body.supplierName,
       invoiceNo: body.invoiceNo,
       sourceText: body.sourceText,

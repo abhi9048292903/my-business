@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
  */
 export async function POST(request: Request) {
   try {
-    assertWebhookSecret(request.headers.get("x-webhook-secret"));
+    const merchant = assertWebhookSecret(request.headers.get("x-webhook-secret"));
     const body = await readJson<{
       invoiceId?: string;
       invoiceNumber?: string;
@@ -21,7 +21,7 @@ export async function POST(request: Request) {
       utr?: string;
     }>(request);
     if (!body.invoiceId && !body.invoiceNumber) return jsonError("invoiceId is required");
-    const result = markInvoicePaid({
+    const result = markInvoicePaid(merchant.id, {
       invoiceId: body.invoiceId,
       invoiceNumber: body.invoiceNumber,
       amountPaise: body.amountPaise,

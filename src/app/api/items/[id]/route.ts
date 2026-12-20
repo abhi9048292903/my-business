@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { archiveItem, updateItem } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, readJson } from "@/lib/http";
 import { rupeesToPaise } from "@/lib/money";
 
@@ -9,6 +10,8 @@ export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ id: string }> };
 
 export async function PATCH(request: Request, ctx: Ctx) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const { id } = await ctx.params;
     const body = await readJson<{
@@ -26,7 +29,7 @@ export async function PATCH(request: Request, ctx: Ctx) {
       serviceType?: string | null;
     }>(request);
     if (!body.name?.trim()) return jsonError("Item name is required");
-    const item = updateItem(id, {
+    const item = updateItem(auth.merchantId, id, {
       name: body.name,
       barcode: body.barcode,
       categoryId: body.categoryId,
@@ -46,8 +49,10 @@ export async function PATCH(request: Request, ctx: Ctx) {
   }
 }
 
-export async function DELETE(_request: Request, ctx: Ctx) {
+export async function DELETE(request: Request, ctx: Ctx) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   const { id } = await ctx.params;
-  archiveItem(id);
+  archiveItem(auth.merchantId, id);
   return NextResponse.json({ ok: true });
 }

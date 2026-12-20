@@ -2,7 +2,8 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api, rememberShop, type Shop } from "@/lib/client/types";
+import Link from "next/link";
+import { api, rememberShop, type Me, type Shop } from "@/lib/client/types";
 
 const BUSINESS_TYPES = [
   {
@@ -35,7 +36,8 @@ export function SetupScreen() {
   const router = useRouter();
   const [businessType, setBusinessType] = useState("freelance");
   const [businessName, setBusinessName] = useState("");
-  const [mobile, setMobile] = useState("");
+  const [me, setMe] = useState<Me | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [upiVpa, setUpiVpa] = useState("");
   const [gstin, setGstin] = useState("");
   const [address, setAddress] = useState("");
@@ -43,11 +45,14 @@ export function SetupScreen() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // Setup needs a verified login: the phone number comes from there.
   useEffect(() => {
-    api<{ merchant: Shop }>("/api/merchant")
-      .then(() => router.replace("/"))
-      .catch(() => {});
+    api<Me>("/api/auth/me")
+      .then(setMe)
+      .catch(() => router.replace("/login"));
   }, [router]);
+
+  const addingAnother = !!me?.businesses.length;
 
   const selectedConfig = BUSINESS_TYPES.find((b) => b.id === businessType) || BUSINESS_TYPES[0];
 
@@ -60,7 +65,6 @@ export function SetupScreen() {
         method: "POST",
         body: JSON.stringify({
           businessName,
-          mobile,
           upiVpa,
           gstin,
           address,
@@ -79,10 +83,25 @@ export function SetupScreen() {
   return (
     <main className="mx-auto flex min-h-dvh max-w-lg flex-col justify-center px-5 py-10">
       <p className="text-xs font-bold uppercase tracking-[0.18em] muted">Hisaab</p>
-      <h1 className="font-display mt-2 text-5xl leading-none">Configure your business.</h1>
+      <h1 className="font-display mt-2 text-5xl leading-none">
+        {addingAnother ? "Add another business." : "Set up your business."}
+      </h1>
       <p className="mt-3 text-lg muted">
-        Instant bills, locked UPI amounts, and khata ledger tailored for your business model and services.
+        {addingAnother
+          ? "Each business keeps its own catalog, bills, khata and UPI ID. Switch between them in Settings."
+          : "Three quick details and you can start billing. Everything else can wait."}
       </p>
+      {me ? (
+        <p className="mt-2 text-sm muted">
+          Logged in as <span className="font-semibold">+91 {me.user.mobile}</span>
+          {addingAnother ? (
+            <>
+              {" · "}
+              <Link href="/settings" className="font-semibold underline">Cancel</Link>
+            </>
+          ) : null}
+        </p>
+      ) : null}
       <form onSubmit={submit} className="surface mt-8 grid gap-4 p-4">
         <div>
           <label className="block text-sm font-semibold mb-2">Business Type & Model</label>
@@ -120,18 +139,6 @@ export function SetupScreen() {
           />
         </label>
         <label className="grid gap-1 text-sm font-semibold">
-          Mobile number
-          <input
-            className="field"
-            required
-            inputMode="numeric"
-            maxLength={10}
-            value={mobile}
-            onChange={(event) => setMobile(event.target.value)}
-            placeholder="98XXXXXXXX"
-          />
-        </label>
-        <label className="grid gap-1 text-sm font-semibold">
           UPI ID
           <input
             className="field"
@@ -142,6 +149,16 @@ export function SetupScreen() {
             autoCapitalize="none"
           />
         </label>
+        <button
+          type="button"
+          className="text-left text-sm font-semibold underline"
+          aria-expanded={moreOpen}
+          onClick={() => setMoreOpen((open) => !open)}
+        >
+          {moreOpen ? "Hide GSTIN & address" : "Add GSTIN & address (optional, can do later)"}
+        </button>
+        {moreOpen ? (
+        <>
         <label className="grid gap-1 text-sm font-semibold">
           GSTIN <span className="font-normal muted">(optional)</span>
           <input
@@ -160,6 +177,8 @@ export function SetupScreen() {
             placeholder="Bangalore, India"
           />
         </label>
+        </>
+        ) : null}
         <label className="flex items-center gap-3 py-2 text-sm font-semibold cursor-pointer">
           <input
             type="checkbox"
@@ -178,7 +197,7 @@ export function SetupScreen() {
         </label>
         {error ? <p className="text-sm font-semibold text-[var(--danger)]">{error}</p> : null}
         <button className="btn btn-primary" disabled={busy} type="submit">
-          {busy ? "Saving…" : "Start billing"}
+          {busy ? "Saving…" : "Start business"}
         </button>
       </form>
     </main>

@@ -1,7 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
-import { api, rememberShop, type Shop } from "@/lib/client/types";
+import { api, forgetShop, rememberShop, type Me, type Shop } from "@/lib/client/types";
 
 const THEMES = [
   { id: "light", label: "Light" },
@@ -22,9 +23,11 @@ export function SettingsScreen() {
   const [theme, setTheme] = useState("light");
   const [presetBusy, setPresetBusy] = useState(false);
   const [presetMode, setPresetMode] = useState<"append" | "replace">("append");
+  const [me, setMe] = useState<Me | null>(null);
 
   useEffect(() => {
     api<{ merchant: Shop }>("/api/merchant").then((data) => setShop(data.merchant)).catch(() => {});
+    api<Me>("/api/auth/me").then(setMe).catch(() => {});
     setTheme(document.documentElement.dataset.theme || "light");
   }, []);
 
@@ -73,6 +76,18 @@ export function SettingsScreen() {
     }
   }
 
+  async function switchBusiness(merchantId: string) {
+    await api("/api/auth/switch", { method: "POST", body: JSON.stringify({ merchantId }) });
+    forgetShop();
+    window.location.assign("/");
+  }
+
+  async function logout() {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    forgetShop();
+    window.location.assign("/login");
+  }
+
   function chooseTheme(next: string) {
     setTheme(next);
     document.documentElement.dataset.theme = next;
@@ -86,15 +101,42 @@ export function SettingsScreen() {
       <p className="text-xs font-bold uppercase tracking-[0.16em] muted">Business Configuration</p>
       <h1 className="font-display text-4xl">Settings</h1>
 
+      <div className="surface mt-4 grid gap-2 p-4">
+        <div className="flex items-center justify-between">
+          <p className="font-semibold">Your businesses</p>
+          {me ? <p className="text-xs muted">+91 {me.user.mobile}</p> : null}
+        </div>
+        {me?.businesses.map((business) => {
+          const open = business.id === shop.id;
+          return (
+            <button
+              key={business.id}
+              type="button"
+              disabled={open}
+              onClick={() => switchBusiness(business.id)}
+              className={`rounded-2xl border p-3 text-left ${open ? "border-[var(--ink)] ring-1 ring-[var(--ink)]" : "border-[var(--line)]"}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-sm">{business.business_name}</span>
+                <span className="text-xs font-bold muted">{open ? "Open now" : "Switch"}</span>
+              </div>
+              <p className="text-xs muted">{BUSINESS_TYPES.find((type) => type.id === business.business_type)?.label || business.business_type}</p>
+            </button>
+          );
+        })}
+        <Link href="/setup" className="btn btn-ghost text-sm">+ Add another business</Link>
+        <button type="button" className="btn btn-ghost text-sm" onClick={logout}>Log out</button>
+      </div>
+
       <form onSubmit={save} className="mt-4 grid gap-3">
         <div>
-          <label className="text-sm font-semibold">Business Model & Services Type</label>
+          <label className="text-sm font-semibold">What kind of business is this?</label>
           <div className="mt-1 grid grid-cols-2 gap-2">
             {BUSINESS_TYPES.map((type) => (
               <button
                 key={type.id}
                 type="button"
-                className="pill text-center py-2 text-xs font-bold"
+                className="pill h-auto min-h-12 whitespace-normal rounded-2xl px-3 py-2 text-center text-xs font-bold leading-tight"
                 aria-pressed={(shop.business_type || "retail") === type.id}
                 onClick={() => setShop({ ...shop, business_type: type.id })}
               >
@@ -107,13 +149,13 @@ export function SettingsScreen() {
         <label className="text-sm font-semibold">Business name
           <input className="field mt-1" value={shop.business_name} onChange={(event) => setShop({ ...shop, business_name: event.target.value })} />
         </label>
-        <label className="text-sm font-semibold">Mobile
+        <label className="text-sm font-semibold">Business contact mobile <span className="font-normal muted">(printed on bills)</span>
           <input className="field mt-1" value={shop.mobile} onChange={(event) => setShop({ ...shop, mobile: event.target.value })} />
         </label>
-        <label className="text-sm font-semibold">UPI ID
+        <label className="text-sm font-semibold">UPI ID <span className="font-normal muted">(payments from bill QR codes go here)</span>
           <input className="field mt-1" value={shop.upi_vpa} onChange={(event) => setShop({ ...shop, upi_vpa: event.target.value })} />
         </label>
-        <label className="text-sm font-semibold">GSTIN
+        <label className="text-sm font-semibold">GSTIN <span className="font-normal muted">(optional, shown on tax invoices)</span>
           <input className="field mt-1" value={shop.gstin || ""} onChange={(event) => setShop({ ...shop, gstin: event.target.value })} />
         </label>
         <label className="text-sm font-semibold">Address
@@ -126,25 +168,25 @@ export function SettingsScreen() {
             </button>
           ))}
         </div>
-        <button className="btn btn-primary" type="submit">Save Business Profile</button>
+        <button className="btn btn-primary" type="submit">Save changes</button>
       </form>
 
       {/* Catalog & Service Presets */}
       <div className="surface mt-6 p-4">
-        <p className="font-semibold text-base">Service & Catalog Presets</p>
+        <p className="font-semibold text-base">Ready-made catalogs</p>
         <p className="text-xs muted mt-1">
-          Instantly load ready-to-bill freelance services or human resource staffing profiles into your catalog.
+          Start faster: add a ready list of common items or services, then edit prices to match yours.
         </p>
 
-        <div className="mt-3 flex items-center gap-2">
-          <span className="text-xs font-semibold">Mode:</span>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold">When loading:</span>
           <button
             type="button"
             className="pill text-xs"
             aria-pressed={presetMode === "append"}
             onClick={() => setPresetMode("append")}
           >
-            Append (keep existing)
+            Keep my items
           </button>
           <button
             type="button"
@@ -152,7 +194,7 @@ export function SettingsScreen() {
             aria-pressed={presetMode === "replace"}
             onClick={() => setPresetMode("replace")}
           >
-            Replace catalog
+            Replace my items
           </button>
         </div>
 
@@ -161,28 +203,28 @@ export function SettingsScreen() {
             type="button"
             disabled={presetBusy}
             onClick={() => applyPreset("freelance")}
-            className="btn btn-ghost text-left flex justify-between items-center text-sm py-2 px-3"
+            className="btn btn-ghost h-auto justify-between gap-3 rounded-2xl px-3 py-2 text-left text-sm"
           >
             <span>+ Load Freelance Services (Web Dev, UI/UX, SEO, Consulting)</span>
-            <span className="text-xs font-bold muted">hr / project</span>
+            <span className="shrink-0 text-xs font-bold muted">hr / project</span>
           </button>
           <button
             type="button"
             disabled={presetBusy}
             onClick={() => applyPreset("staffing")}
-            className="btn btn-ghost text-left flex justify-between items-center text-sm py-2 px-3"
+            className="btn btn-ghost h-auto justify-between gap-3 rounded-2xl px-3 py-2 text-left text-sm"
           >
             <span>+ Load Human Resources & Staffing (Engineers, DevOps, Trades)</span>
-            <span className="text-xs font-bold muted">month / day</span>
+            <span className="shrink-0 text-xs font-bold muted">month / day</span>
           </button>
           <button
             type="button"
             disabled={presetBusy}
             onClick={() => applyPreset("retail")}
-            className="btn btn-ghost text-left flex justify-between items-center text-sm py-2 px-3"
+            className="btn btn-ghost h-auto justify-between gap-3 rounded-2xl px-3 py-2 text-left text-sm"
           >
             <span>+ Load Retail / Grocery Goods</span>
-            <span className="text-xs font-bold muted">pcs / kg</span>
+            <span className="shrink-0 text-xs font-bold muted">pcs / kg</span>
           </button>
         </div>
       </div>

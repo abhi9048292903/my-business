@@ -13,17 +13,16 @@ export function PayScreen({ id }: { id: string }) {
   useEffect(() => {
     let stop = false;
     const pull = () => {
-      api<{ invoice: BillView }>(`/api/invoices/${id}`)
+      api<{ invoice: BillView; businessName: string }>(`/api/pay/${id}`)
         .then((data) => {
-          if (!stop) setBill(data.invoice);
+          if (stop) return;
+          setBill(data.invoice);
+          setShopName(data.businessName);
         })
         .catch((err) => {
           if (!stop) setError(err instanceof Error ? err.message : "Bill not found");
         });
     };
-    api<{ merchant: { business_name: string } }>("/api/merchant")
-      .then((data) => setShopName(data.merchant.business_name))
-      .catch(() => {});
     pull();
     const timer = setInterval(pull, 2000);
     return () => {

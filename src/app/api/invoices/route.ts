@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createInvoice, listInvoices } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, originFrom, readJson } from "@/lib/http";
 import type { CartInputLine, GstMode } from "@/lib/pricing";
 
@@ -7,11 +8,15 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   const status = new URL(request.url).searchParams.get("status") || undefined;
-  return NextResponse.json({ invoices: listInvoices(status) });
+  return NextResponse.json({ invoices: listInvoices(auth.merchantId, status) });
 }
 
 export async function POST(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const body = await readJson<{
       lines?: CartInputLine[];
@@ -24,7 +29,7 @@ export async function POST(request: Request) {
     }>(request);
     if (!body.lines?.length) return jsonError("Add at least one item");
     if (!body.paymentMode) return jsonError("Choose UPI, cash, or udhar");
-    const invoice = createInvoice({
+    const invoice = createInvoice(auth.merchantId, {
       lines: body.lines,
       gstMode: body.gstMode === "NON_GST" ? "NON_GST" : "GST",
       billDiscountPercent: body.billDiscountPercent,
