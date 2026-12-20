@@ -62,6 +62,16 @@ export function InventoryScreen() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState("");
 
+  // Changing the type of a saved item drops its stock or rate meaning, so ask first.
+  function switchType(next: Draft["itemType"]) {
+    if (!draft || draft.itemType === next || !draft.id) return true;
+    return window.confirm(
+      next === "product"
+        ? `Change "${draft.name}" to a product? It will start tracking stock.`
+        : `Change "${draft.name}" to a service? Its stock count will no longer be tracked.`,
+    );
+  }
+
   async function load() {
     const data = await api<{ items: CatalogItem[]; categories: Category[] }>("/api/items");
     setItems(data.items);
@@ -136,13 +146,13 @@ export function InventoryScreen() {
               icon={<IconPlus />}
               onClick={() => setDraft(blankService("freelance"))}
             >
-              + Service
+              Service
             </HeaderButton>
             <HeaderButton
               icon={<IconPlus />}
               onClick={() => setDraft(blankProduct())}
             >
-              + Product
+              Product
             </HeaderButton>
           </div>
         </HeaderActions>
@@ -304,13 +314,14 @@ export function InventoryScreen() {
 
             {/* Type Switcher */}
             <div>
-              <label className="text-xs font-bold uppercase tracking-wider muted">Type</label>
+              <p className="text-xs font-bold uppercase tracking-wider muted">What are you adding?</p>
               <div className="mt-1 grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  className="pill py-2 text-sm font-semibold"
+                  className="pill h-auto whitespace-normal rounded-2xl px-3 py-2 text-left text-sm font-semibold"
                   aria-pressed={draft.itemType === "service"}
                   onClick={() =>
+                    switchType("service") &&
                     setDraft({
                       ...draft,
                       itemType: "service",
@@ -320,13 +331,15 @@ export function InventoryScreen() {
                     })
                   }
                 >
-                  ⚡ Service (Freelance / HR)
+                  <span className="block">Service</span>
+                  <span className="block text-xs font-normal muted">Work you do, billed by time or project</span>
                 </button>
                 <button
                   type="button"
-                  className="pill py-2 text-sm font-semibold"
+                  className="pill h-auto whitespace-normal rounded-2xl px-3 py-2 text-left text-sm font-semibold"
                   aria-pressed={draft.itemType === "product"}
                   onClick={() =>
+                    switchType("product") &&
                     setDraft({
                       ...draft,
                       itemType: "product",
@@ -334,7 +347,8 @@ export function InventoryScreen() {
                     })
                   }
                 >
-                  📦 Physical Product
+                  <span className="block">Product</span>
+                  <span className="block text-xs font-normal muted">Goods you sell, with stock count</span>
                 </button>
               </div>
             </div>
@@ -345,7 +359,7 @@ export function InventoryScreen() {
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    className="pill text-xs py-1.5"
+                    className="pill h-auto min-h-10 whitespace-normal rounded-2xl px-2 py-1.5 text-xs leading-tight"
                     aria-pressed={draft.serviceType === "freelance"}
                     onClick={() => setDraft({ ...draft, serviceType: "freelance", unit: "hr" })}
                   >
@@ -353,7 +367,7 @@ export function InventoryScreen() {
                   </button>
                   <button
                     type="button"
-                    className="pill text-xs py-1.5"
+                    className="pill h-auto min-h-10 whitespace-normal rounded-2xl px-2 py-1.5 text-xs leading-tight"
                     aria-pressed={draft.serviceType === "staffing"}
                     onClick={() => setDraft({ ...draft, serviceType: "staffing", unit: "month" })}
                   >
@@ -392,9 +406,10 @@ export function InventoryScreen() {
             {draft.itemType === "product" ? (
               <label className="text-xs font-semibold">
                 Barcode (optional)
+                <span className="block font-normal muted">Lets you add this item to a bill by scanning the pack.</span>
                 <input
                   className="field mt-1"
-                  placeholder="8901001000011"
+                  placeholder="Scan or type the code on the pack"
                   value={draft.barcode}
                   onChange={(event) => setDraft({ ...draft, barcode: event.target.value })}
                 />
@@ -419,7 +434,7 @@ export function InventoryScreen() {
 
             <div className="grid grid-cols-2 gap-2">
               <label className="text-xs font-semibold">
-                Billing Unit
+                Sold per
                 <select
                   className="field mt-1"
                   value={draft.unit}
@@ -450,6 +465,9 @@ export function InventoryScreen() {
 
             <label className="text-xs font-semibold">
               {draft.itemType === "service" ? `Rate per ${draft.unit} (₹)` : "Selling price (₹)"}
+              <span className="block font-normal muted">
+                {draft.itemType === "service" ? "What you charge the client, before GST." : "What the customer pays for one unit."}
+              </span>
               <input
                 className="field mt-1"
                 required
@@ -463,21 +481,21 @@ export function InventoryScreen() {
             {draft.itemType === "product" ? (
               <div className="grid grid-cols-2 gap-2">
                 <label className="text-xs font-semibold">
-                  Current Stock
+                  In stock now
                   <input
                     className="field mt-1"
                     inputMode="decimal"
-                    placeholder="Stock"
+                    placeholder="e.g. 24"
                     value={draft.stockQty}
                     onChange={(event) => setDraft({ ...draft, stockQty: event.target.value })}
                   />
                 </label>
                 <label className="text-xs font-semibold">
-                  Low Stock Alert
+                  Warn me below
                   <input
                     className="field mt-1"
                     inputMode="decimal"
-                    placeholder="Low at"
+                    placeholder="e.g. 5"
                     value={draft.lowStockQty}
                     onChange={(event) => setDraft({ ...draft, lowStockQty: event.target.value })}
                   />
@@ -486,20 +504,21 @@ export function InventoryScreen() {
             ) : null}
 
             <button className="btn btn-primary mt-2" type="submit">
-              {draft.id ? "Update" : "Create"} {draft.itemType === "service" ? "Service" : "Item"}
+              {draft.id ? "Save changes" : draft.itemType === "service" ? "Add service" : "Add product"}
             </button>
 
             {draft.id ? (
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="mx-auto min-h-11 px-4 text-sm font-semibold text-[var(--danger)] underline-offset-4 hover:underline"
                 onClick={async () => {
+                  if (!window.confirm(`Remove "${draft.name}" from your catalog? Old bills keep it.`)) return;
                   await api(`/api/items/${draft.id}`, { method: "DELETE" });
                   setDraft(null);
                   await load();
                 }}
               >
-                Archive
+                Remove from catalog
               </button>
             ) : null}
           </div>

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { flushOutbox, pendingBills } from "@/lib/client/offline";
-import { api, rememberShop, type Shop } from "@/lib/client/types";
+import { api, ApiError, rememberedShop, rememberShop, type Shop } from "@/lib/client/types";
 import { HeaderActions, HeaderButton, HeaderLink, IconSettings, IconSun } from "@/components/HeaderActions";
 
 const LINKS = [
@@ -12,6 +12,7 @@ const LINKS = [
   { href: "/inventory", label: "Catalog" },
   { href: "/khata", label: "Khata" },
   { href: "/invoices", label: "Bills" },
+  { href: "/purchases", label: "Purchase" },
 ];
 
 function applyTheme(theme: string) {
@@ -37,8 +38,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         setShop(data.merchant);
         setReady(true);
       })
-      .catch(() => {
-        if (!cancelled) router.replace("/setup");
+      .catch((error) => {
+        // api() already redirects to /login or /setup when it should. Anything else
+        // is most likely no network: open with the business saved on this phone.
+        if (cancelled || (error instanceof ApiError && (error.status === 401 || error.code === "NO_BUSINESS"))) return;
+        const saved = rememberedShop();
+        if (saved) {
+          setShop(saved);
+          setReady(true);
+        } else {
+          router.replace("/login");
+        }
       });
     return () => {
       cancelled = true;
@@ -111,12 +121,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <nav className="mt-8 grid gap-2">
           {LINKS.map((link) => (
             <Link key={link.href} href={link.href} aria-current={pathname === link.href ? "page" : undefined} className="nav-link rounded-2xl px-3 py-3 font-semibold">
-              {link.label}
+              {link.href === "/purchases" ? "Purchases" : link.label}
             </Link>
           ))}
-          <Link href="/purchases" className="nav-link rounded-2xl px-3 py-3 font-semibold" aria-current={pathname === "/purchases" ? "page" : undefined}>
-            Purchases
-          </Link>
           <Link href="/settings" className="nav-link rounded-2xl px-3 py-3 font-semibold" aria-current={pathname === "/settings" ? "page" : undefined}>
             Settings
           </Link>
@@ -124,14 +131,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
       <div>
         <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--bg)]/90 px-4 py-3 backdrop-blur">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-[0.16em] muted">Hisaab · {typeLabel}</p>
-            <p className="font-semibold leading-tight">{shop.business_name}</p>
+          <div className="min-w-0">
+            <p className="truncate text-xs font-bold uppercase tracking-[0.12em] muted">
+              <span className="hidden sm:inline">Hisaab · </span>
+              {typeLabel}
+            </p>
+            <Link href="/settings" className="flex min-w-0 items-center gap-1 font-semibold leading-tight" title="Switch or add a business">
+              <span className="truncate">{shop.business_name}</span> <span aria-hidden className="shrink-0 muted">▾</span>
+            </Link>
           </div>
           <HeaderActions>
             <span className="header-status">{online ? (queued ? `${queued} to sync` : "Online") : "Offline"}</span>
-            <HeaderButton icon={<IconSun />} onClick={toggleSun} aria-pressed={contrast} aria-label="Toggle sunlight contrast">
-              Sun
+            <HeaderButton icon={<IconSun />} onClick={toggleSun} aria-pressed={contrast} aria-label="Sunlight mode: high contrast for outdoor use" title="Sunlight mode">
+              Sunlight
             </HeaderButton>
             <HeaderLink href="/settings" icon={<IconSettings />} className="header-btn-mobile" aria-label="Settings">
               Settings
@@ -140,9 +152,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
         <main className="px-4 pb-40 pt-4 lg:pb-10">{children}</main>
       </div>
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 gap-1 border-t border-[var(--line)] bg-[var(--elev)] px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] lg:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 gap-1 border-t border-[var(--line)] bg-[var(--elev)] px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] lg:hidden">
         {LINKS.map((link) => (
-          <Link key={link.href} href={link.href} aria-current={pathname === link.href ? "page" : undefined} className="nav-link rounded-2xl py-2 text-center text-sm font-bold">
+          <Link key={link.href} href={link.href} aria-current={pathname === link.href ? "page" : undefined} className="nav-link rounded-2xl py-2 text-center text-[13px] font-bold">
             {link.label}
           </Link>
         ))}

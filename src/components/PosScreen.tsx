@@ -2,8 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { queueBill } from "@/lib/client/offline";
-import { api, rememberedShop, type BillView, type CatalogItem, type Category, type Party } from "@/lib/client/types";
-import { formatINR } from "@/lib/money";
+import { api, ApiError, rememberedShop, type BillView, type CatalogItem, type Category, type Party } from "@/lib/client/types";
+import { formatINR, formatINRShort } from "@/lib/money";
 import { priceBill, type GstMode } from "@/lib/pricing";
 import { buildUpiUri } from "@/lib/upi";
 import { HeaderActions, HeaderButton, IconClose, IconMic, IconScan } from "./HeaderActions";
@@ -40,6 +40,8 @@ function qtyText(qty: number) {
 }
 
 function offlineError(error: unknown) {
+  // The server answered, so the phone is online: show the real error instead of queueing.
+  if (error instanceof ApiError) return false;
   if (error instanceof TypeError) return true;
   return error instanceof Error && /fetch|network|failed/i.test(error.message);
 }
@@ -248,7 +250,7 @@ export function PosScreen() {
           setBusy(false);
           return;
         }
-        await queueBill({ ...payload, createdAt: new Date().toISOString() });
+        await queueBill({ ...payload, merchantId: shop.id, createdAt: new Date().toISOString() });
         const local: BillView = {
           id: clientId,
           number: "OFFLINE",
@@ -418,8 +420,8 @@ export function PosScreen() {
                     {item.skills}
                   </span>
                 ) : null}
-                <span className="mt-2 flex items-end justify-between gap-2">
-                  <span className="font-display text-2xl leading-none">{formatINR(item.price_paise)}</span>
+                <span className="mt-2 flex flex-wrap items-baseline gap-x-1">
+                  <span className="font-display text-xl leading-tight sm:text-2xl">{formatINRShort(item.price_paise)}</span>
                   <span className="text-xs font-bold muted">/{item.unit}</span>
                 </span>
                 <span className="mt-1 block text-xs font-bold">

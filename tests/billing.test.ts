@@ -66,27 +66,31 @@ test("invoice posts stock, udhar, and webhook reconciliation", async () => {
     upiVpa: "shop@okaxis",
     sampleCatalog: true,
   });
-  const customers = billing.listCustomers();
+  const M = merchant.id;
+  const customers = billing.listCustomers(M);
   const sunita = customers.find((customer) => customer.name === "Sunita Devi");
   assert.ok(sunita);
   assert.equal(sunita.balance_paise, 25000);
 
-  const invoice = billing.createInvoice({
+  const sugarItem = billing.listItems(M).find((item) => item.name === "Sugar");
+  const milkItem = billing.listItems(M).find((item) => item.name === "Milk");
+  assert.ok(sugarItem && milkItem);
+  const invoice = billing.createInvoice(M, {
     paymentMode: "UPI",
     gstMode: "GST",
-    lines: [{ itemId: "item_sugar", name: "Sugar", qty: 2, unitPricePaise: 5200, gstRate: 5, unit: "kg" }],
+    lines: [{ itemId: sugarItem.id, name: "Sugar", qty: 2, unitPricePaise: 5200, gstRate: 5, unit: "kg" }],
   });
   assert.equal(invoice.status, "UNPAID");
   assert.match(invoice.upi_uri || "", /am=104\.00/);
-  const sugar = billing.listItems().find((item) => item.id === "item_sugar");
+  const sugar = billing.listItems(M).find((item) => item.id === sugarItem.id);
   assert.equal(sugar?.stock_qty, 38);
 
-  assert.throws(() => billing.markInvoicePaid({
+  assert.throws(() => billing.markInvoicePaid(M, {
     invoiceId: invoice.id,
     amountPaise: 100,
     source: "UPI_WEBHOOK",
   }));
-  const paid = billing.markInvoicePaid({
+  const paid = billing.markInvoicePaid(M, {
     invoiceId: invoice.id,
     amountPaise: invoice.total_paise,
     source: "UPI_WEBHOOK",
@@ -95,20 +99,20 @@ test("invoice posts stock, udhar, and webhook reconciliation", async () => {
   assert.equal(paid.invoice.status, "PAID");
   assert.equal(paid.already, false);
 
-  const credit = billing.createInvoice({
+  const credit = billing.createInvoice(M, {
     paymentMode: "CREDIT",
     gstMode: "NON_GST",
     customerId: sunita.id,
-    lines: [{ itemId: "item_milk", name: "Milk", qty: 1, unitPricePaise: 5800, gstRate: 0, unit: "L" }],
+    lines: [{ itemId: milkItem.id, name: "Milk", qty: 1, unitPricePaise: 5800, gstRate: 0, unit: "L" }],
   });
   assert.equal(credit.status, "CREDIT");
-  assert.equal(billing.listCustomers().find((customer) => customer.id === sunita.id)?.balance_paise, 30800);
+  assert.equal(billing.listCustomers(M).find((customer) => customer.id === sunita.id)?.balance_paise, 30800);
 
-  const sms = billing.reconcileSms(`Rs.58.00 received for ${credit.number}`);
+  const sms = billing.reconcileSms(M, `Rs.58.00 received for ${credit.number}`);
   assert.equal(sms.matched, false);
 
-  billing.cancelInvoice(credit.id);
-  assert.equal(billing.listCustomers().find((customer) => customer.id === sunita.id)?.balance_paise, 25000);
+  billing.cancelInvoice(M, credit.id);
+  assert.equal(billing.listCustomers(M).find((customer) => customer.id === sunita.id)?.balance_paise, 25000);
   assert.equal(merchant.upi_vpa, "shop@okaxis");
 });
 
@@ -124,13 +128,14 @@ test("service items support freelance work and human resources with skills and n
   });
 
   assert.equal(merchant.business_type, "staffing");
+  const M = merchant.id;
 
   // Check that staffing preset seeded categories and services
-  const categories = billing.listCategories();
+  const categories = billing.listCategories(M);
   assert.ok(categories.some((c) => c.name.includes("Engineering Staffing") || c.name.includes("Talent")));
 
-  const items = billing.listItems();
-  const frontendDev = items.find((i) => i.id === "hr_senior_frontend");
+  const items = billing.listItems(M);
+  const frontendDev = items.find((i) => i.name === "Senior Frontend Engineer (Dedicated Placement)");
   assert.ok(frontendDev);
   assert.equal(frontendDev?.item_type, "service");
   assert.equal(frontendDev?.unit, "month");
@@ -138,7 +143,7 @@ test("service items support freelance work and human resources with skills and n
   assert.ok(frontendDev?.skills?.includes("React"));
 
   // Create custom freelance service
-  const freelanceWork = billing.createItem({
+  const freelanceWork = billing.createItem(M, {
     name: "Custom Full-Stack Web Development",
     unit: "hr",
     pricePaise: 250000, // ₹2500/hr
@@ -153,7 +158,7 @@ test("service items support freelance work and human resources with skills and n
   assert.equal(freelanceWork.skills, "React, Node.js, Next.js, GraphQL");
 
   // Bill 40 hours of freelance work and 2 months of HR frontend dev placement
-  const invoice = billing.createInvoice({
+  const invoice = billing.createInvoice(M, {
     paymentMode: "UPI",
     gstMode: "GST",
     lines: [
@@ -182,14 +187,14 @@ test("service items support freelance work and human resources with skills and n
   assert.equal(invoice.total_paise, 35000000);
 
   // Verify stock was not touched and remains 0
-  const refreshedWork = billing.listItems().find((i) => i.id === freelanceWork.id);
+  const refreshedWork = billing.listItems(M).find((i) => i.id === freelanceWork.id);
   assert.equal(refreshedWork?.stock_qty, 0);
-  const refreshedHR = billing.listItems().find((i) => i.id === frontendDev.id);
+  const refreshedHR = billing.listItems(M).find((i) => i.id === frontendDev.id);
   assert.equal(refreshedHR?.stock_qty, 0);
 
   // Cancelling does not alter stock
-  billing.cancelInvoice(invoice.id);
-  const afterCancel = billing.listItems().find((i) => i.id === freelanceWork.id);
+  billing.cancelInvoice(M, invoice.id);
+  const afterCancel = billing.listItems(M).find((i) => i.id === freelanceWork.id);
   assert.equal(afterCancel?.stock_qty, 0);
 });
 

@@ -1,3 +1,5 @@
+import { NextResponse } from "next/server";
+import { requireMerchant } from "@/lib/auth";
 import { getInvoice } from "@/lib/billing";
 import { subscribeInvoice } from "@/lib/realtime";
 
@@ -7,8 +9,10 @@ export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ id: string }> };
 
 export async function GET(request: Request, ctx: Ctx) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   const { id } = await ctx.params;
-  const invoice = getInvoice(id);
+  const invoice = getInvoice(auth.merchantId, id);
   if (!invoice) return new Response("Not found", { status: 404 });
 
   const encoder = new TextEncoder();

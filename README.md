@@ -10,7 +10,18 @@ npm test
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The first screen asks for your business type (Freelance, Human Resources & Staffing, Retail, or Hybrid), name, mobile, UPI ID, and optional GSTIN.
+Open [http://localhost:3000](http://localhost:3000). Log in with a mobile number and a 6-digit code. In development the code is shown on the login screen and printed in the server log. A new number then sets up its first business: type (Freelance, Human Resources & Staffing, Retail, or Hybrid), name and UPI ID. GSTIN and address are optional.
+
+### Accounts and businesses
+
+- One login (phone number) can own several businesses, for example a shop and a freelance practice. Each business has its own catalog, bills, invoice numbers, khata, purchases, UPI ID and webhook secret.
+- Switch or add businesses in **Settings → Your businesses**.
+- A business created before login existed belongs to whoever first logs in with the mobile number saved on it.
+
+| Env var | Purpose |
+| --- | --- |
+| `AUTH_SECRET` | Required in production. Used to hash login codes. |
+| `OTP_PROVIDER` | `console` (default, development only). Add a real SMS or WhatsApp provider in `src/lib/otp-provider.ts` before going live. |
 
 ### Business Types & Services
 - **Freelance & Consulting**: Hourly (`hr`), daily (`day`), and fixed-project (`project`) deliverables for web development, UI/UX design, cloud architecture, and marketing.
@@ -40,7 +51,9 @@ Amounts are integer paise. Selling prices are tax-inclusive. In GST mode the til
 
 | Table | Holds |
 | --- | --- |
-| `merchant` | Shop name, mobile, UPI ID, GSTIN, business type, webhook secret, printer width |
+| `users`, `sessions`, `otp_codes` | Phone login. Codes and session tokens are stored only as hashes |
+| `merchant`, `merchant_members` | Businesses and who can open them. Every other table has `merchant_id` |
+| `merchant` columns | Shop name, mobile, UPI ID, GSTIN, business type, webhook secret, printer width |
 | `categories`, `items` | Name, barcode, GST rate, stock, item type (`product` / `service`), skills, service type |
 | `customers`, `ledger_entries` | Khata. Positive balance means the customer owes the business |
 | `invoices`, `invoice_lines` | `UNPAID`, `PAID`, `CREDIT`, `CANCELLED` |
@@ -52,8 +65,13 @@ Amounts are integer paise. Selling prices are tax-inclusive. In GST mode the til
 
 | Method | Path | Role |
 | --- | --- | --- |
-| `POST` | `/api/merchant` | Create business profile with business model type |
-| `GET`, `PATCH` | `/api/merchant` | Read or edit profile, printer width, and business type |
+| `POST` | `/api/auth/otp` | `{ mobile }` sends a login code (30 s resend wait, 5 an hour) |
+| `POST` | `/api/auth/verify` | `{ mobile, code }` logs in (5 tries per code) and sets an httpOnly session cookie |
+| `GET` | `/api/auth/me` | Logged-in user, their businesses, the open one |
+| `POST` | `/api/auth/switch` | `{ merchantId }` opens another of the user's businesses |
+| `POST` | `/api/auth/logout` | Ends the session |
+| `POST` | `/api/merchant` | Add a business to the logged-in user and open it |
+| `GET`, `PATCH` | `/api/merchant` | Read or edit the open business |
 | `POST` | `/api/catalog/preset` | Load / append service catalogs (freelance, staffing, retail) |
 | `GET`, `POST` | `/api/items` | Catalog (items & services) |
 | `PATCH`, `DELETE` | `/api/items/:id` | Edit or archive item / service |
@@ -68,7 +86,9 @@ Amounts are integer paise. Selling prices are tax-inclusive. In GST mode the til
 | `POST` | `/api/purchases` | `action: "parse"` or save stock |
 | `POST` | `/api/sync` | Flush offline bills. Totals are recomputed |
 | `GET`, `POST` | `/api/customers` and `/api/customers/:id/ledger` | Khata |
-| `GET` | `/pay/:id` | Customer page: QR plus an `upi://` button for WhatsApp |
+| `GET` | `/pay/:id`, `/api/pay/:id` | Public customer page: one bill, QR, and an `upi://` button. No login |
+
+All other `/api` routes need a session and work on the open business. Webhooks find the business by its `x-webhook-secret`.
 
 UPI payload shape: `upi://pay?pa=shop@okaxis&am=104.00&cu=INR&tn=INV1001&tr=INV1001`.
 
@@ -87,4 +107,4 @@ The catalog is cached on the phone. If the network fails mid-bill, the bill is w
 
 ## Security notes
 
-Treat the phone as the merchant’s device. The webhook secret is visible in Settings because the merchant is who configures the bank. Do not expose this server on the public internet without HTTPS and without turning off casual access to the till. Customer payment pages reveal only that one bill.
+Every app screen and API needs a phone login, and each query is limited to a business the user belongs to. The webhook secret is shown in Settings to the business owner, who is the one who configures the bank. Run behind HTTPS in production (the session cookie is `Secure` there). Customer payment pages reveal only that one bill.

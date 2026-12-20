@@ -1,11 +1,14 @@
 import { NextResponse } from "next/server";
 import { applyCatalogPreset, listCategories, listItems } from "@/lib/billing";
+import { requireMerchant } from "@/lib/auth";
 import { jsonError, readJson } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const auth = requireMerchant(request);
+  if (auth instanceof NextResponse) return auth;
   try {
     const body = await readJson<{
       businessType?: string;
@@ -16,12 +19,12 @@ export async function POST(request: Request) {
       return jsonError("Business type is required");
     }
 
-    const stats = applyCatalogPreset(body.businessType, body.mode || "replace");
+    const stats = applyCatalogPreset(auth.merchantId, body.businessType, body.mode || "replace");
     return NextResponse.json({
       success: true,
       stats,
-      items: listItems(),
-      categories: listCategories(),
+      items: listItems(auth.merchantId),
+      categories: listCategories(auth.merchantId),
     });
   } catch (error) {
     return jsonError(error instanceof Error ? error.message : "Could not apply preset");

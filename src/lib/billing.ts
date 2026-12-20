@@ -19,11 +19,38 @@ import { publishInvoice } from "./realtime";
 
 export type PublicMerchant = Merchant;
 
-export function getMerchant(): Merchant | undefined {
-  return one<Merchant>("SELECT * FROM merchant LIMIT 1");
+export function getMerchant(merchantId: string): Merchant | undefined {
+  return one<Merchant>("SELECT * FROM merchant WHERE id = ?", merchantId);
+}
+
+function requireMerchant(merchantId: string): Merchant {
+  const merchant = getMerchant(merchantId);
+  if (!merchant) throw new Error("Set up the business first");
+  return merchant;
+}
+
+/** Businesses this user can open, newest first. */
+export function listUserMerchants(userId: string): Array<Pick<Merchant, "id" | "business_name" | "business_type" | "upi_vpa" | "created_at"> & { role: string }> {
+  return many(
+    `SELECT merchant.id, merchant.business_name, merchant.business_type, merchant.upi_vpa, merchant.created_at, merchant_members.role
+     FROM merchant_members JOIN merchant ON merchant.id = merchant_members.merchant_id
+     WHERE merchant_members.user_id = ?
+     ORDER BY merchant.created_at DESC`,
+    userId,
+  );
+}
+
+export function userCanAccessMerchant(userId: string, merchantId: string): boolean {
+  return !!one("SELECT 1 FROM merchant_members WHERE user_id = ? AND merchant_id = ?", userId, merchantId);
+}
+
+export function merchantByWebhookSecret(secret: string | null): Merchant | undefined {
+  if (!secret) return undefined;
+  return one<Merchant>("SELECT * FROM merchant WHERE webhook_secret = ?", secret);
 }
 
 export function createMerchant(input: {
+  ownerUserId?: string | null;
   businessName: string;
   mobile: string;
   upiVpa: string;
@@ -32,7 +59,6 @@ export function createMerchant(input: {
   businessType?: string;
   sampleCatalog?: boolean;
 }): Merchant {
-  if (getMerchant()) throw new Error("This device already has a shop profile");
   const now = new Date().toISOString();
   const businessType = input.businessType?.trim() || "retail";
   const merchant: Merchant = {
@@ -45,14 +71,15 @@ export function createMerchant(input: {
     webhook_secret: randomBytes(16).toString("hex"),
     printer_width: "58",
     business_type: businessType,
+    owner_user_id: input.ownerUserId || null,
     created_at: now,
   };
 
   transaction(() => {
     getDb()
       .prepare(
-        `INSERT INTO merchant (id, business_name, mobile, upi_vpa, gstin, address, webhook_secret, printer_width, business_type, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO merchant (id, business_name, mobile, upi_vpa, gstin, address, webhook_secret, printer_width, business_type, owner_user_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         merchant.id,
@@ -64,35 +91,41 @@ export function createMerchant(input: {
         merchant.webhook_secret,
         merchant.printer_width,
         merchant.business_type,
+        merchant.owner_user_id,
         merchant.created_at,
       );
+    if (merchant.owner_user_id) {
+      getDb()
+        .prepare("INSERT INTO merchant_members (merchant_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)")
+        .run(merchant.id, merchant.owner_user_id, now);
+    }
 
     if (input.sampleCatalog !== false) {
-      applyCatalogPreset(businessType, "replace");
+      applyCatalogPreset(merchant.id, businessType, "replace");
 
       const ramesh = randomUUID();
       const sunita = randomUUID();
       const insertCustomer = getDb().prepare(
-        "INSERT INTO customers (id, name, mobile, balance_paise, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO customers (id, merchant_id, name, mobile, balance_paise, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       );
       if (businessType === "freelance" || businessType === "staffing") {
-        insertCustomer.run(ramesh, "Acme Tech Ventures", "9845011122", 0, now);
-        insertCustomer.run(sunita, "Nova Cloud Solutions", "9845033344", 5000000, now);
+        insertCustomer.run(ramesh, merchant.id, "Acme Tech Ventures", "9845011122", 0, now);
+        insertCustomer.run(sunita, merchant.id, "Nova Cloud Solutions", "9845033344", 5000000, now);
         getDb()
           .prepare(
-            `INSERT INTO ledger_entries (id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
-             VALUES (?, ?, NULL, ?, 'OPENING', ?, ?)`,
+            `INSERT INTO ledger_entries (id, merchant_id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
+             VALUES (?, ?, ?, NULL, ?, 'OPENING', ?, ?)`,
           )
-          .run(randomUUID(), sunita, 5000000, "Opening balance (retainer invoice)", now);
+          .run(randomUUID(), merchant.id, sunita, 5000000, "Opening balance (retainer invoice)", now);
       } else {
-        insertCustomer.run(ramesh, "Ramesh Kumar", "9845011122", 0, now);
-        insertCustomer.run(sunita, "Sunita Devi", "9845033344", 25000, now);
+        insertCustomer.run(ramesh, merchant.id, "Ramesh Kumar", "9845011122", 0, now);
+        insertCustomer.run(sunita, merchant.id, "Sunita Devi", "9845033344", 25000, now);
         getDb()
           .prepare(
-            `INSERT INTO ledger_entries (id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
-             VALUES (?, ?, NULL, ?, 'OPENING', ?, ?)`,
+            `INSERT INTO ledger_entries (id, merchant_id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
+             VALUES (?, ?, ?, NULL, ?, 'OPENING', ?, ?)`,
           )
-          .run(randomUUID(), sunita, 25000, "Opening udhar", now);
+          .run(randomUUID(), merchant.id, sunita, 25000, "Opening udhar", now);
       }
     }
   });
@@ -100,41 +133,64 @@ export function createMerchant(input: {
   return merchant;
 }
 
-export function applyCatalogPreset(businessType: string, mode: "replace" | "append" = "replace"): { itemsCount: number; categoriesCount: number } {
+/**
+ * Loads a sample catalog into one business. Preset ids are templates only: every
+ * business gets its own fresh ids so two businesses never share or overwrite rows.
+ * "append" skips categories and items whose name the business already has.
+ */
+export function applyCatalogPreset(
+  merchantId: string,
+  businessType: string,
+  mode: "replace" | "append" = "replace",
+): { itemsCount: number; categoriesCount: number } {
   const { categories, items } = getCatalogPreset(businessType);
   const now = new Date().toISOString();
 
   return transaction(() => {
+    const db = getDb();
     if (mode === "replace") {
-      getDb().exec("DELETE FROM items");
-      getDb().exec("DELETE FROM categories");
+      // Archive rather than delete: old bills and stock movements still point at these items.
+      db.prepare("UPDATE items SET active = 0 WHERE merchant_id = ?").run(merchantId);
     }
 
-    const insertCategory = getDb().prepare(
-      "INSERT OR IGNORE INTO categories (id, name, sort_order) VALUES (?, ?, ?)",
-    );
+    const categoryIds = new Map<string, string>();
+    let categoriesCount = 0;
+    const findCategory = db.prepare("SELECT id FROM categories WHERE merchant_id = ? AND lower(name) = lower(?)");
+    const insertCategory = db.prepare("INSERT INTO categories (id, merchant_id, name, sort_order) VALUES (?, ?, ?, ?)");
     for (const category of categories) {
-      insertCategory.run(category.id, category.name, category.sort_order);
+      const found = findCategory.get(merchantId, category.name) as { id: string } | undefined;
+      if (found) {
+        categoryIds.set(category.id, found.id);
+        continue;
+      }
+      const id = randomUUID();
+      insertCategory.run(id, merchantId, category.name, category.sort_order);
+      categoryIds.set(category.id, id);
+      categoriesCount += 1;
     }
 
-    const insertItem = getDb().prepare(
-      `INSERT OR REPLACE INTO items (
-        id, name, sku, barcode, category_id, unit, price_paise, gst_rate,
+    const findItem = db.prepare("SELECT id FROM items WHERE merchant_id = ? AND active = 1 AND lower(name) = lower(?)");
+    const insertItem = db.prepare(
+      `INSERT INTO items (
+        id, merchant_id, name, sku, barcode, category_id, unit, price_paise, gst_rate,
         stock_qty, low_stock_qty, track_stock, item_type, skills, service_type, active, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     );
 
+    let itemsCount = 0;
     for (const item of items) {
+      if (findItem.get(merchantId, item.name)) continue;
       const isService = item.itemType === "service";
       const trackStock = isService ? 0 : (item.trackStock ?? 1);
       const stockQty = isService ? 0 : (item.stock ?? 0);
       const lowStockQty = isService ? 0 : (item.low ?? 0);
       insertItem.run(
-        item.id,
+        randomUUID(),
+        merchantId,
         item.name,
         item.barcode ? item.barcode.slice(-4) : null,
         item.barcode || null,
-        item.categoryId,
+        categoryIds.get(item.categoryId) || null,
         item.unit,
         seedPrice(item.price),
         item.gst,
@@ -146,15 +202,18 @@ export function applyCatalogPreset(businessType: string, mode: "replace" | "appe
         item.serviceType || null,
         now,
       );
+      itemsCount += 1;
     }
 
-    return { itemsCount: items.length, categoriesCount: categories.length };
+    return { itemsCount, categoriesCount };
   });
 }
 
-export function updateMerchant(patch: Partial<Pick<Merchant, "business_name" | "mobile" | "upi_vpa" | "gstin" | "address" | "printer_width" | "business_type">>): Merchant {
-  const current = getMerchant();
-  if (!current) throw new Error("Set up the shop first");
+export function updateMerchant(
+  merchantId: string,
+  patch: Partial<Pick<Merchant, "business_name" | "mobile" | "upi_vpa" | "gstin" | "address" | "printer_width" | "business_type">>,
+): Merchant {
+  const current = requireMerchant(merchantId);
   const next = {
     ...current,
     ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
@@ -164,24 +223,42 @@ export function updateMerchant(patch: Partial<Pick<Merchant, "business_name" | "
       `UPDATE merchant SET business_name = ?, mobile = ?, upi_vpa = ?, gstin = ?, address = ?, printer_width = ?, business_type = ? WHERE id = ?`,
     )
     .run(next.business_name, next.mobile, next.upi_vpa, next.gstin, next.address, next.printer_width, next.business_type || "retail", current.id);
-  return getMerchant() as Merchant;
+  return getMerchant(current.id) as Merchant;
 }
 
-export function listCategories() {
-  return many<{ id: string; name: string; sort_order: number }>("SELECT * FROM categories ORDER BY sort_order");
+export function listCategories(merchantId: string) {
+  return many<{ id: string; name: string; sort_order: number }>(
+    "SELECT id, name, sort_order FROM categories WHERE merchant_id = ? ORDER BY sort_order",
+    merchantId,
+  );
 }
 
-export function listItems(): Item[] {
+export function listItems(merchantId: string): Item[] {
   return many<Item>(
     `SELECT items.*, categories.name AS category_name
      FROM items
      LEFT JOIN categories ON categories.id = items.category_id
-     WHERE items.active = 1
+     WHERE items.merchant_id = ? AND items.active = 1
      ORDER BY items.name`,
+    merchantId,
   );
 }
 
-export function createItem(input: {
+function getItem(merchantId: string, id: string): Item | undefined {
+  return one<Item>(
+    "SELECT items.*, categories.name AS category_name FROM items LEFT JOIN categories ON categories.id = items.category_id WHERE items.id = ? AND items.merchant_id = ?",
+    id,
+    merchantId,
+  );
+}
+
+/** A category id from the client is only kept if it belongs to this business. */
+function ownCategoryId(merchantId: string, categoryId: string | null | undefined): string | null {
+  if (!categoryId) return null;
+  return one<{ id: string }>("SELECT id FROM categories WHERE id = ? AND merchant_id = ?", categoryId, merchantId)?.id || null;
+}
+
+export function createItem(merchantId: string, input: {
   name: string;
   barcode?: string;
   categoryId?: string;
@@ -205,14 +282,15 @@ export function createItem(input: {
 
   getDb()
     .prepare(
-      `INSERT INTO items (id, name, sku, barcode, category_id, unit, price_paise, gst_rate, stock_qty, low_stock_qty, track_stock, item_type, skills, service_type, active, created_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      `INSERT INTO items (id, merchant_id, name, sku, barcode, category_id, unit, price_paise, gst_rate, stock_qty, low_stock_qty, track_stock, item_type, skills, service_type, active, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
     )
     .run(
       id,
+      merchantId,
       input.name.trim(),
       input.barcode?.trim() || null,
-      input.categoryId || null,
+      ownCategoryId(merchantId, input.categoryId),
       input.unit,
       Math.round(input.pricePaise),
       input.gstRate,
@@ -224,10 +302,10 @@ export function createItem(input: {
       input.serviceType?.trim() || null,
       now,
     );
-  return one<Item>("SELECT items.*, categories.name AS category_name FROM items LEFT JOIN categories ON categories.id = items.category_id WHERE items.id = ?", id) as Item;
+  return getItem(merchantId, id) as Item;
 }
 
-export function updateItem(id: string, input: {
+export function updateItem(merchantId: string, id: string, input: {
   name: string;
   barcode?: string;
   categoryId?: string | null;
@@ -241,7 +319,7 @@ export function updateItem(id: string, input: {
   skills?: string | null;
   serviceType?: string | null;
 }) {
-  const existing = one<Item>("SELECT * FROM items WHERE id = ? AND active = 1", id);
+  const existing = one<Item>("SELECT * FROM items WHERE id = ? AND merchant_id = ? AND active = 1", id, merchantId);
   if (!existing) throw new Error("Item not found");
   const itemType = input.itemType || existing.item_type || "product";
   const isService = itemType === "service";
@@ -252,12 +330,12 @@ export function updateItem(id: string, input: {
   transaction(() => {
     getDb()
       .prepare(
-        `UPDATE items SET name = ?, barcode = ?, category_id = ?, unit = ?, price_paise = ?, gst_rate = ?, low_stock_qty = ?, stock_qty = ?, track_stock = ?, item_type = ?, skills = ?, service_type = ? WHERE id = ?`,
+        `UPDATE items SET name = ?, barcode = ?, category_id = ?, unit = ?, price_paise = ?, gst_rate = ?, low_stock_qty = ?, stock_qty = ?, track_stock = ?, item_type = ?, skills = ?, service_type = ? WHERE id = ? AND merchant_id = ?`,
       )
       .run(
         input.name.trim(),
         input.barcode?.trim() || null,
-        input.categoryId || null,
+        ownCategoryId(merchantId, input.categoryId),
         input.unit,
         Math.round(input.pricePaise),
         input.gstRate,
@@ -268,23 +346,24 @@ export function updateItem(id: string, input: {
         input.skills !== undefined ? (input.skills?.trim() || null) : (existing.skills || null),
         input.serviceType !== undefined ? (input.serviceType?.trim() || null) : (existing.service_type || null),
         id,
+        merchantId,
       );
     if (trackStock === 1) {
       const delta = stockQty - existing.stock_qty;
       if (Math.abs(delta) > 0.0001) {
         getDb()
           .prepare(
-            `INSERT INTO stock_movements (id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, 'ADJUST', 'item', ?, ?)`,
+            `INSERT INTO stock_movements (id, merchant_id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, ?, 'ADJUST', 'item', ?, ?)`,
           )
-          .run(randomUUID(), id, delta, id, new Date().toISOString());
+          .run(randomUUID(), merchantId, id, delta, id, new Date().toISOString());
       }
     }
   });
-  return one<Item>("SELECT items.*, categories.name AS category_name FROM items LEFT JOIN categories ON categories.id = items.category_id WHERE items.id = ?", id) as Item;
+  return getItem(merchantId, id) as Item;
 }
 
-export function archiveItem(id: string) {
-  getDb().prepare("UPDATE items SET active = 0 WHERE id = ?").run(id);
+export function archiveItem(merchantId: string, id: string) {
+  getDb().prepare("UPDATE items SET active = 0 WHERE id = ? AND merchant_id = ?").run(id, merchantId);
 }
 
 export type CreateInvoiceInput = {
@@ -306,34 +385,51 @@ function hydrate(invoice: Invoice): InvoiceDetail {
   };
 }
 
-export function getInvoice(id: string): InvoiceDetail | undefined {
+export function getInvoice(merchantId: string, id: string): InvoiceDetail | undefined {
+  const invoice = one<Invoice>("SELECT * FROM invoices WHERE id = ? AND merchant_id = ?", id, merchantId);
+  if (!invoice) return undefined;
+  return hydrate(invoice);
+}
+
+/**
+ * For the customer's /pay page: anyone holding the bill link (an unguessable UUID)
+ * sees that one bill and the business's display name. Nothing else.
+ */
+export function getPublicBill(id: string): { invoice: InvoiceDetail; businessName: string } | undefined {
   const invoice = one<Invoice>("SELECT * FROM invoices WHERE id = ?", id);
+  if (!invoice?.merchant_id) return undefined;
+  const merchant = getMerchant(invoice.merchant_id);
+  if (!merchant) return undefined;
+  return { invoice: hydrate(invoice), businessName: merchant.business_name };
+}
+
+function getInvoiceByClient(merchantId: string, clientId: string): InvoiceDetail | undefined {
+  const invoice = one<Invoice>("SELECT * FROM invoices WHERE client_id = ? AND merchant_id = ?", clientId, merchantId);
   if (!invoice) return undefined;
   return hydrate(invoice);
 }
 
-export function getInvoiceByClient(clientId: string): InvoiceDetail | undefined {
-  const invoice = one<Invoice>("SELECT * FROM invoices WHERE client_id = ?", clientId);
-  if (!invoice) return undefined;
-  return hydrate(invoice);
+export function listInvoices(merchantId: string, status?: string): Invoice[] {
+  if (status) {
+    return many<Invoice>(
+      "SELECT * FROM invoices WHERE merchant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 200",
+      merchantId,
+      status,
+    );
+  }
+  return many<Invoice>("SELECT * FROM invoices WHERE merchant_id = ? ORDER BY created_at DESC LIMIT 200", merchantId);
 }
 
-export function listInvoices(status?: string): Invoice[] {
-  if (status) return many<Invoice>("SELECT * FROM invoices WHERE status = ? ORDER BY created_at DESC LIMIT 200", status);
-  return many<Invoice>("SELECT * FROM invoices ORDER BY created_at DESC LIMIT 200");
-}
-
-function nextSeq(): number {
-  const row = one<{ seq: number }>("SELECT COALESCE(MAX(seq), 1000) AS seq FROM invoices");
+function nextSeq(merchantId: string): number {
+  const row = one<{ seq: number }>("SELECT COALESCE(MAX(seq), 1000) AS seq FROM invoices WHERE merchant_id = ?", merchantId);
   return (row?.seq || 1000) + 1;
 }
 
-export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
-  const merchant = getMerchant();
-  if (!merchant) throw new Error("Set up the shop first");
+export function createInvoice(merchantId: string, input: CreateInvoiceInput): InvoiceDetail {
+  const merchant = requireMerchant(merchantId);
   if (!input.lines.length) throw new Error("Add at least one item");
   if (input.clientId) {
-    const existing = getInvoiceByClient(input.clientId);
+    const existing = getInvoiceByClient(merchantId, input.clientId);
     if (existing) return existing;
   }
   if (input.paymentMode === "CREDIT" && !input.customerId) throw new Error("Choose a customer for udhar");
@@ -351,7 +447,7 @@ export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
   if (priced.totalPaise <= 0) throw new Error("Bill total must be more than zero");
 
   const customer = input.customerId
-    ? one<Customer>("SELECT * FROM customers WHERE id = ?", input.customerId)
+    ? one<Customer>("SELECT * FROM customers WHERE id = ? AND merchant_id = ?", input.customerId, merchantId)
     : undefined;
   if (input.customerId && !customer) throw new Error("Customer not found");
 
@@ -360,7 +456,7 @@ export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
   const status = input.paymentMode === "CASH" ? "PAID" : input.paymentMode === "CREDIT" ? "CREDIT" : "UNPAID";
 
   transaction(() => {
-    const seq = nextSeq();
+    const seq = nextSeq(merchantId);
     const number = `INV${seq}`;
     const lockedUri = buildUpiUri({
       vpa: merchant.upi_vpa,
@@ -371,13 +467,14 @@ export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
     getDb()
       .prepare(
         `INSERT INTO invoices (
-          id, client_id, seq, number, customer_id, customer_name, status, payment_mode, gst_mode,
+          id, merchant_id, client_id, seq, number, customer_id, customer_name, status, payment_mode, gst_mode,
           subtotal_paise, discount_paise, tax_paise, total_paise, bill_discount_percent, notes,
           upi_uri, utr, payment_source, paid_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
+        merchantId,
         input.clientId || null,
         seq,
         number,
@@ -405,15 +502,19 @@ export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const moveStock = getDb().prepare(
-      `INSERT INTO stock_movements (id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, 'SALE', 'invoice', ?, ?)`,
+      `INSERT INTO stock_movements (id, merchant_id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, ?, 'SALE', 'invoice', ?, ?)`,
     );
-    const decrement = getDb().prepare("UPDATE items SET stock_qty = stock_qty - ? WHERE id = ? AND track_stock = 1");
+    const decrement = getDb().prepare(
+      "UPDATE items SET stock_qty = stock_qty - ? WHERE id = ? AND merchant_id = ? AND track_stock = 1",
+    );
 
     for (const line of priced.lines) {
+      // An item id from another business is dropped: the line still bills, but touches no stock.
+      const item = line.itemId ? one<Item>("SELECT * FROM items WHERE id = ? AND merchant_id = ?", line.itemId, merchantId) : undefined;
       insertLine.run(
         randomUUID(),
         id,
-        line.itemId || null,
+        item?.id || null,
         line.name,
         line.unit || "pcs",
         line.qty,
@@ -427,30 +528,27 @@ export function createInvoice(input: CreateInvoiceInput): InvoiceDetail {
         line.lineTotalPaise,
         line.note || null,
       );
-      if (line.itemId) {
-        const item = one<Item>("SELECT * FROM items WHERE id = ?", line.itemId);
-        if (item && item.track_stock === 1) {
-          decrement.run(line.qty, line.itemId);
-          moveStock.run(randomUUID(), line.itemId, -line.qty, id, now);
-        }
+      if (item && item.track_stock === 1) {
+        decrement.run(line.qty, item.id, merchantId);
+        moveStock.run(randomUUID(), merchantId, item.id, -line.qty, id, now);
       }
     }
 
     if (input.paymentMode === "CREDIT" && customer) {
       getDb()
         .prepare(
-          `INSERT INTO ledger_entries (id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
-           VALUES (?, ?, ?, ?, 'CREDIT_SALE', ?, ?)`,
+          `INSERT INTO ledger_entries (id, merchant_id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
+           VALUES (?, ?, ?, ?, ?, 'CREDIT_SALE', ?, ?)`,
         )
-        .run(randomUUID(), customer.id, id, priced.totalPaise, number, now);
+        .run(randomUUID(), merchantId, customer.id, id, priced.totalPaise, number, now);
       getDb().prepare("UPDATE customers SET balance_paise = balance_paise + ? WHERE id = ?").run(priced.totalPaise, customer.id);
     }
   });
 
-  return getInvoice(id) as InvoiceDetail;
+  return getInvoice(merchantId, id) as InvoiceDetail;
 }
 
-export function markInvoicePaid(input: {
+export function markInvoicePaid(merchantId: string, input: {
   invoiceId?: string;
   invoiceNumber?: string;
   amountPaise?: number | null;
@@ -459,24 +557,24 @@ export function markInvoicePaid(input: {
   payload?: unknown;
 }): { invoice: InvoiceDetail; already: boolean } {
   const invoice = input.invoiceId
-    ? one<Invoice>("SELECT * FROM invoices WHERE id = ?", input.invoiceId)
+    ? one<Invoice>("SELECT * FROM invoices WHERE id = ? AND merchant_id = ?", input.invoiceId, merchantId)
     : input.invoiceNumber
-      ? one<Invoice>("SELECT * FROM invoices WHERE number = ?", input.invoiceNumber)
+      ? one<Invoice>("SELECT * FROM invoices WHERE number = ? AND merchant_id = ?", input.invoiceNumber, merchantId)
       : undefined;
   if (!invoice) {
-    logPayment(null, input.source, input.payload ?? input, "NOT_FOUND");
+    logPayment(merchantId, null, input.source, input.payload ?? input, "NOT_FOUND");
     throw new Error("Invoice not found");
   }
   if (invoice.status === "PAID") {
-    logPayment(invoice.id, input.source, input.payload ?? input, "ALREADY_PAID");
+    logPayment(merchantId, invoice.id, input.source, input.payload ?? input, "ALREADY_PAID");
     return { invoice: hydrate(invoice), already: true };
   }
   if (invoice.status !== "UNPAID") {
-    logPayment(invoice.id, input.source, input.payload ?? input, "NOT_PAYABLE");
+    logPayment(merchantId, invoice.id, input.source, input.payload ?? input, "NOT_PAYABLE");
     throw new Error(`Invoice is ${invoice.status}`);
   }
   if (input.amountPaise != null && input.amountPaise !== invoice.total_paise) {
-    logPayment(invoice.id, input.source, input.payload ?? input, "AMOUNT_MISMATCH");
+    logPayment(merchantId, invoice.id, input.source, input.payload ?? input, "AMOUNT_MISMATCH");
     throw new Error("Amount does not match this bill");
   }
 
@@ -486,8 +584,8 @@ export function markInvoicePaid(input: {
       .prepare("UPDATE invoices SET status = 'PAID', paid_at = ?, utr = ?, payment_source = ? WHERE id = ? AND status = 'UNPAID'")
       .run(now, input.utr || null, input.source, invoice.id);
   });
-  logPayment(invoice.id, input.source, input.payload ?? input, "PAID");
-  const fresh = getInvoice(invoice.id) as InvoiceDetail;
+  logPayment(merchantId, invoice.id, input.source, input.payload ?? input, "PAID");
+  const fresh = getInvoice(merchantId, invoice.id) as InvoiceDetail;
   publishInvoice(invoice.id, { status: "PAID", invoice: fresh, spoken: paymentSpeech(fresh) });
   return { invoice: fresh, already: false };
 }
@@ -497,20 +595,20 @@ export function paymentSpeech(invoice: Invoice): string {
   return `Payment of ₹${rupees} received successfully via UPI`;
 }
 
-function logPayment(invoiceId: string | null, source: string, payload: unknown, outcome: string) {
+function logPayment(merchantId: string, invoiceId: string | null, source: string, payload: unknown, outcome: string) {
   getDb()
     .prepare(
-      `INSERT INTO payment_events (id, invoice_id, source, payload, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO payment_events (id, merchant_id, invoice_id, source, payload, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(randomUUID(), invoiceId, source, JSON.stringify(payload ?? {}), outcome, new Date().toISOString());
+    .run(randomUUID(), merchantId, invoiceId, source, JSON.stringify(payload ?? {}), outcome, new Date().toISOString());
 }
 
-export function reconcileSms(text: string): { matched: boolean; reason: string; invoice?: InvoiceDetail; already?: boolean } {
+export function reconcileSms(merchantId: string, text: string): { matched: boolean; reason: string; invoice?: InvoiceDetail; already?: boolean } {
   const parsed = parseUpiSms(text);
-  logPayment(null, "SMS", { text, parsed }, "RECEIVED");
+  logPayment(merchantId, null, "SMS", { text, parsed }, "RECEIVED");
   if (parsed.invoiceNumber) {
     try {
-      const result = markInvoicePaid({
+      const result = markInvoicePaid(merchantId, {
         invoiceNumber: parsed.invoiceNumber,
         amountPaise: parsed.amountPaise,
         source: "SMS",
@@ -524,11 +622,12 @@ export function reconcileSms(text: string): { matched: boolean; reason: string; 
   }
   if (parsed.amountPaise == null) return { matched: false, reason: "No amount in the message" };
   const candidates = many<Invoice>(
-    "SELECT * FROM invoices WHERE status = 'UNPAID' AND total_paise = ? ORDER BY created_at DESC",
+    "SELECT * FROM invoices WHERE merchant_id = ? AND status = 'UNPAID' AND total_paise = ? ORDER BY created_at DESC",
+    merchantId,
     parsed.amountPaise,
   );
   if (candidates.length === 1) {
-    const result = markInvoicePaid({
+    const result = markInvoicePaid(merchantId, {
       invoiceId: candidates[0].id,
       amountPaise: parsed.amountPaise,
       source: "SMS",
@@ -541,57 +640,59 @@ export function reconcileSms(text: string): { matched: boolean; reason: string; 
   return { matched: false, reason: "Several unpaid bills share that amount" };
 }
 
-export function cancelInvoice(id: string): InvoiceDetail {
-  const invoice = getInvoice(id);
+export function cancelInvoice(merchantId: string, id: string): InvoiceDetail {
+  const invoice = getInvoice(merchantId, id);
   if (!invoice) throw new Error("Invoice not found");
   if (invoice.status === "CANCELLED") return invoice;
   const now = new Date().toISOString();
   transaction(() => {
-    getDb().prepare("UPDATE invoices SET status = 'CANCELLED' WHERE id = ?").run(id);
-    const restock = getDb().prepare("UPDATE items SET stock_qty = stock_qty + ? WHERE id = ? AND track_stock = 1");
+    getDb().prepare("UPDATE invoices SET status = 'CANCELLED' WHERE id = ? AND merchant_id = ?").run(id, merchantId);
+    const restock = getDb().prepare(
+      "UPDATE items SET stock_qty = stock_qty + ? WHERE id = ? AND merchant_id = ? AND track_stock = 1",
+    );
     const movement = getDb().prepare(
-      `INSERT INTO stock_movements (id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, 'CANCEL', 'invoice', ?, ?)`,
+      `INSERT INTO stock_movements (id, merchant_id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, ?, 'CANCEL', 'invoice', ?, ?)`,
     );
     for (const line of invoice.lines) {
       if (!line.item_id) continue;
-      const item = one<Item>("SELECT * FROM items WHERE id = ?", line.item_id);
+      const item = one<Item>("SELECT * FROM items WHERE id = ? AND merchant_id = ?", line.item_id, merchantId);
       if (item && item.track_stock === 1) {
-        restock.run(line.qty, line.item_id);
-        movement.run(randomUUID(), line.item_id, line.qty, id, now);
+        restock.run(line.qty, line.item_id, merchantId);
+        movement.run(randomUUID(), merchantId, line.item_id, line.qty, id, now);
       }
     }
     if (invoice.payment_mode === "CREDIT" && invoice.customer_id) {
       getDb()
         .prepare(
-          `INSERT INTO ledger_entries (id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
-           VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, ?)`,
+          `INSERT INTO ledger_entries (id, merchant_id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
+           VALUES (?, ?, ?, ?, ?, 'ADJUSTMENT', ?, ?)`,
         )
-        .run(randomUUID(), invoice.customer_id, id, -invoice.total_paise, `Cancelled ${invoice.number}`, now);
+        .run(randomUUID(), merchantId, invoice.customer_id, id, -invoice.total_paise, `Cancelled ${invoice.number}`, now);
       getDb()
-        .prepare("UPDATE customers SET balance_paise = balance_paise - ? WHERE id = ?")
-        .run(invoice.total_paise, invoice.customer_id);
+        .prepare("UPDATE customers SET balance_paise = balance_paise - ? WHERE id = ? AND merchant_id = ?")
+        .run(invoice.total_paise, invoice.customer_id, merchantId);
     }
   });
-  const fresh = getInvoice(id) as InvoiceDetail;
+  const fresh = getInvoice(merchantId, id) as InvoiceDetail;
   publishInvoice(id, { status: "CANCELLED", invoice: fresh });
   return fresh;
 }
 
-export function listCustomers(): Customer[] {
-  return many<Customer>("SELECT * FROM customers ORDER BY name");
+export function listCustomers(merchantId: string): Customer[] {
+  return many<Customer>("SELECT * FROM customers WHERE merchant_id = ? ORDER BY name", merchantId);
 }
 
-export function createCustomer(input: { name: string; mobile?: string }): Customer {
+export function createCustomer(merchantId: string, input: { name: string; mobile?: string }): Customer {
   const id = randomUUID();
   const now = new Date().toISOString();
   getDb()
-    .prepare("INSERT INTO customers (id, name, mobile, balance_paise, created_at) VALUES (?, ?, ?, 0, ?)")
-    .run(id, input.name.trim(), input.mobile?.trim() || null, now);
+    .prepare("INSERT INTO customers (id, merchant_id, name, mobile, balance_paise, created_at) VALUES (?, ?, ?, ?, 0, ?)")
+    .run(id, merchantId, input.name.trim(), input.mobile?.trim() || null, now);
   return one<Customer>("SELECT * FROM customers WHERE id = ?", id) as Customer;
 }
 
-export function customerLedger(customerId: string) {
-  const customer = one<Customer>("SELECT * FROM customers WHERE id = ?", customerId);
+export function customerLedger(merchantId: string, customerId: string) {
+  const customer = one<Customer>("SELECT * FROM customers WHERE id = ? AND merchant_id = ?", customerId, merchantId);
   if (!customer) throw new Error("Customer not found");
   const entries = many<{
     id: string;
@@ -605,33 +706,40 @@ export function customerLedger(customerId: string) {
   return { customer, entries };
 }
 
-export function receiveKhataPayment(customerId: string, amountPaise: number, note?: string) {
+export function receiveKhataPayment(merchantId: string, customerId: string, amountPaise: number, note?: string) {
   if (!Number.isFinite(amountPaise) || amountPaise <= 0) throw new Error("Enter an amount");
-  const customer = one<Customer>("SELECT * FROM customers WHERE id = ?", customerId);
+  const customer = one<Customer>("SELECT * FROM customers WHERE id = ? AND merchant_id = ?", customerId, merchantId);
   if (!customer) throw new Error("Customer not found");
   const now = new Date().toISOString();
   transaction(() => {
     getDb()
       .prepare(
-        `INSERT INTO ledger_entries (id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
-         VALUES (?, ?, NULL, ?, 'RECEIPT', ?, ?)`,
+        `INSERT INTO ledger_entries (id, merchant_id, customer_id, invoice_id, amount_paise, entry_type, note, created_at)
+         VALUES (?, ?, ?, NULL, ?, 'RECEIPT', ?, ?)`,
       )
-      .run(randomUUID(), customerId, -Math.round(amountPaise), note?.trim() || "Payment received", now);
-    getDb().prepare("UPDATE customers SET balance_paise = balance_paise - ? WHERE id = ?").run(Math.round(amountPaise), customerId);
+      .run(randomUUID(), merchantId, customerId, -Math.round(amountPaise), note?.trim() || "Payment received", now);
+    getDb()
+      .prepare("UPDATE customers SET balance_paise = balance_paise - ? WHERE id = ? AND merchant_id = ?")
+      .run(Math.round(amountPaise), customerId, merchantId);
   });
-  return customerLedger(customerId);
+  return customerLedger(merchantId, customerId);
 }
 
-export function todayReport() {
+export function todayReport(merchantId: string) {
   const start = startOfTodayISO();
   const bills = many<Invoice>(
-    "SELECT * FROM invoices WHERE created_at >= ? AND status != 'CANCELLED'",
+    "SELECT * FROM invoices WHERE merchant_id = ? AND created_at >= ? AND status != 'CANCELLED'",
+    merchantId,
     start,
   );
   const lowStock = many<Item>(
-    "SELECT * FROM items WHERE active = 1 AND track_stock = 1 AND stock_qty <= low_stock_qty ORDER BY stock_qty ASC",
+    "SELECT * FROM items WHERE merchant_id = ? AND active = 1 AND track_stock = 1 AND stock_qty <= low_stock_qty ORDER BY stock_qty ASC",
+    merchantId,
   );
-  const outstanding = one<{ total: number }>("SELECT COALESCE(SUM(balance_paise), 0) AS total FROM customers");
+  const outstanding = one<{ total: number }>(
+    "SELECT COALESCE(SUM(balance_paise), 0) AS total FROM customers WHERE merchant_id = ?",
+    merchantId,
+  );
   return {
     billCount: bills.length,
     billedPaise: bills.reduce((sum, bill) => sum + bill.total_paise, 0),
@@ -653,7 +761,7 @@ export type PurchaseDraftLine = {
   unit?: string;
 };
 
-export function savePurchase(input: {
+export function savePurchase(merchantId: string, input: {
   supplierName?: string;
   invoiceNo?: string;
   sourceText?: string;
@@ -666,21 +774,21 @@ export function savePurchase(input: {
   transaction(() => {
     getDb()
       .prepare(
-        `INSERT INTO purchases (id, supplier_name, invoice_no, total_paise, source_text, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO purchases (id, merchant_id, supplier_name, invoice_no, total_paise, source_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.supplierName?.trim() || null, input.invoiceNo?.trim() || null, total, input.sourceText || null, now);
+      .run(id, merchantId, input.supplierName?.trim() || null, input.invoiceNo?.trim() || null, total, input.sourceText || null, now);
     const insertLine = getDb().prepare(
       `INSERT INTO purchase_lines (id, purchase_id, item_id, name, qty, unit_cost_paise, line_total_paise) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
-    const bump = getDb().prepare("UPDATE items SET stock_qty = stock_qty + ? WHERE id = ?");
+    const bump = getDb().prepare("UPDATE items SET stock_qty = stock_qty + ? WHERE id = ? AND merchant_id = ?");
     const movement = getDb().prepare(
-      `INSERT INTO stock_movements (id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, 'PURCHASE', 'purchase', ?, ?)`,
+      `INSERT INTO stock_movements (id, merchant_id, item_id, qty_delta, reason, ref_type, ref_id, created_at) VALUES (?, ?, ?, ?, 'PURCHASE', 'purchase', ?, ?)`,
     );
     for (const line of input.lines) {
       if (!(line.qty > 0)) throw new Error("Purchase quantity must be positive");
-      let itemId = line.itemId || null;
+      let itemId = line.itemId && getItem(merchantId, line.itemId) ? line.itemId : null;
       if (!itemId && line.createNew) {
-        const created = createItem({
+        const created = createItem(merchantId, {
           name: line.name,
           unit: line.unit || "pcs",
           pricePaise: line.sellingPricePaise ?? line.unitCostPaise,
@@ -693,8 +801,8 @@ export function savePurchase(input: {
       const lineTotal = Math.round(line.qty * line.unitCostPaise);
       insertLine.run(randomUUID(), id, itemId, line.name.trim(), line.qty, Math.round(line.unitCostPaise), lineTotal);
       if (itemId) {
-        bump.run(line.qty, itemId);
-        movement.run(randomUUID(), itemId, line.qty, id, now);
+        bump.run(line.qty, itemId, merchantId);
+        movement.run(randomUUID(), merchantId, itemId, line.qty, id, now);
       }
     }
   });
@@ -705,19 +813,22 @@ export function savePurchase(input: {
   };
 }
 
-export function listPurchases() {
+export function listPurchases(merchantId: string) {
   return many<{
     id: string;
     supplier_name: string | null;
     invoice_no: string | null;
     total_paise: number;
     created_at: string;
-  }>("SELECT id, supplier_name, invoice_no, total_paise, created_at FROM purchases ORDER BY created_at DESC LIMIT 50");
+  }>(
+    "SELECT id, supplier_name, invoice_no, total_paise, created_at FROM purchases WHERE merchant_id = ? ORDER BY created_at DESC LIMIT 50",
+    merchantId,
+  );
 }
 
-export function assertWebhookSecret(header: string | null) {
-  const merchant = getMerchant();
-  if (!merchant) throw new Error("Set up the shop first");
-  if (!header || header !== merchant.webhook_secret) throw new Error("Invalid webhook secret");
+/** Webhooks identify the business by its secret, since they carry no login. */
+export function assertWebhookSecret(header: string | null): Merchant {
+  const merchant = merchantByWebhookSecret(header);
+  if (!merchant) throw new Error("Invalid webhook secret");
   return merchant;
 }
