@@ -21,7 +21,8 @@ Open [http://localhost:3000](http://localhost:3000). Log in with a mobile number
 | Env var | Purpose |
 | --- | --- |
 | `AUTH_SECRET` | Required in production. Used to hash login codes. |
-| `OTP_PROVIDER` | `console` (default, development only). Add a real SMS or WhatsApp provider in `src/lib/otp-provider.ts` before going live. |
+| `OTP_PROVIDER` | `console` (default, development only, refused in production). `screen` = **demo only**: shows the code on the login screen, also in production. Add a real SMS or WhatsApp provider in `src/lib/otp-provider.ts` before real customers use the app. |
+| `OTP_SCREEN_ALLOWLIST` | With `OTP_PROVIDER=screen`: comma-separated mobiles that may log in (e.g. `9845012345,9000000000`). Empty = any number, so anyone with the link could log in as any number. |
 
 ### Business Types & Services
 - **Freelance & Consulting**: Hourly (`hr`), daily (`day`), and fixed-project (`project`) deliverables for web development, UI/UX design, cloud architecture, and marketing.

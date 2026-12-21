@@ -101,3 +101,29 @@ test("a business made before login existed is claimed by its phone number", asyn
   assert.deepEqual(billing.listUserMerchants(user.id).map((m) => m.id), [legacy.id]);
   assert.equal(auth.getSession(cookieRequest(token))?.activeMerchantId, legacy.id);
 });
+
+test("demo screen OTP works in production and honours the allowlist", async () => {
+  const auth = await import("../src/lib/auth.ts");
+  const env = process.env as Record<string, string | undefined>;
+  const saved = { NODE_ENV: env.NODE_ENV, AUTH_SECRET: env.AUTH_SECRET, OTP_PROVIDER: env.OTP_PROVIDER, OTP_SCREEN_ALLOWLIST: env.OTP_SCREEN_ALLOWLIST };
+  try {
+    env.NODE_ENV = "production";
+    env.AUTH_SECRET = "test-secret-for-production-mode-check";
+    env.OTP_PROVIDER = "console";
+    await assert.rejects(() => auth.requestOtp("9000000101"), /OTP_PROVIDER/);
+
+    env.OTP_PROVIDER = "screen";
+    env.OTP_SCREEN_ALLOWLIST = "+91 90000 00102, 9000000103";
+    const sent = await auth.requestOtp("9000000102");
+    assert.match(sent.devCode || "", /^\d{6}$/);
+    await assert.rejects(() => auth.requestOtp("9000000104"), /invited numbers only/);
+
+    env.OTP_SCREEN_ALLOWLIST = "";
+    assert.match((await auth.requestOtp("9000000105")).devCode || "", /^\d{6}$/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
+});

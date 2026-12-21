@@ -138,7 +138,7 @@ export function LoginScreen() {
           </label>
           {devCode ? (
             <p className="rounded-xl border border-dashed border-[var(--line)] p-2 text-xs muted">
-              Development mode: your code is <span className="font-bold">{devCode}</span> (also printed in the server log).
+              Demo mode: your code is <span className="font-bold tabular-nums">{devCode}</span>. In the real app it arrives by SMS.
             </p>
           ) : null}
           {error ? <p className="text-sm font-semibold text-[var(--danger)]">{error}</p> : null}

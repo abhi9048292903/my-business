@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { NextResponse } from "next/server";
 import { listUserMerchants, userCanAccessMerchant } from "./billing";
 import { getDb, one, transaction, type User } from "./db";
-import { sendOtp } from "./otp-provider";
+import { otpAllowedFor, sendOtp } from "./otp-provider";
 import { isValidIndianMobile } from "./upi";
 
 export const SESSION_COOKIE = "hisaab_session";
@@ -46,6 +46,7 @@ export function normalizeMobile(raw: string | undefined | null): string | null {
 export async function requestOtp(rawMobile: string): Promise<{ resendInSeconds: number; devCode?: string }> {
   const mobile = normalizeMobile(rawMobile);
   if (!mobile) throw new AuthError("Enter a valid 10-digit mobile number");
+  if (!otpAllowedFor(mobile)) throw new AuthError("This demo is open to invited numbers only", 403);
 
   const now = Date.now();
   const recent = getDb()
